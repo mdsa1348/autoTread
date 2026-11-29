@@ -487,6 +487,118 @@ function calcFVG(candles) {
 }
 
 // ============================================================
+// STRATEGY 1: Liquidity Sweep + FVG Reversal (Silver Bullet)
+// Detects BSL/SSL swing sweep + rejection + FVG displacement/mitigation
+// ============================================================
+function calcLiquiditySweepFVG(candles, smcStructure, fvgData) {
+  const empty = { signal: 'NEUTRAL', sweepType: null, sweptLevel: null, hasFVG: false, score: 0 };
+  if (!candles || candles.length < 20 || !smcStructure) return empty;
+
+  const recentCount = 6;
+  const recentStart = candles.length - recentCount;
+  const recent = candles.slice(recentStart);
+  const currentPrice = candles[candles.length - 1].close;
+
+  const priorHighs = (smcStructure.swingHighs || []).filter(s => s.index < recentStart);
+  const priorLows  = (smcStructure.swingLows  || []).filter(s => s.index < recentStart);
+
+  let bslSwept = null;
+  let sslSwept = null;
+
+  for (const sh of priorHighs) {
+    if (recent.some(c => c.high > sh.price && c.close < sh.price)) {
+      bslSwept = sh;
+    }
+  }
+  for (const sl of priorLows) {
+    if (recent.some(c => c.low < sl.price && c.close > sl.price)) {
+      sslSwept = sl;
+    }
+  }
+
+  const hasBearFVG = (fvgData?.bearishFVGs?.length || 0) > 0;
+  const hasBullFVG = (fvgData?.bullishFVGs?.length || 0) > 0;
+  const inBearFVG = fvgData?.fvgScore < 0;
+  const inBullFVG = fvgData?.fvgScore > 0;
+
+  if (bslSwept && currentPrice < bslSwept.price) {
+    const score = hasBearFVG ? (inBearFVG ? -2.5 : -2.0) : -0.8;
+    return {
+      signal: hasBearFVG ? 'BEARISH_SWEEP_FVG' : 'BSL_SWEEP',
+      sweepType: 'BSL',
+      sweptLevel: bslSwept.price,
+      hasFVG: hasBearFVG,
+      score
+    };
+  }
+
+  if (sslSwept && currentPrice > sslSwept.price) {
+    const score = hasBullFVG ? (inBullFVG ? 2.5 : 2.0) : 0.8;
+    return {
+      signal: hasBullFVG ? 'BULLISH_SWEEP_FVG' : 'SSL_SWEEP',
+      sweepType: 'SSL',
+      sweptLevel: sslSwept.price,
+      hasFVG: hasBullFVG,
+      score
+    };
+  }
+
+  return empty;
+}
+
+// ============================================================
+// STRATEGY 2: AMD + FVG (Accumulation -> Manipulation -> FVG -> Distribution)
+// Power of 3: tight accumulation range -> Judas sweep -> FVG displacement -> distribution
+// ============================================================
+function calcAMDFVG(candles, fvgData, atr) {
+  const empty = { phase: 'NONE', signal: 'NEUTRAL', accHigh: null, accLow: null, hasFVG: false, score: 0 };
+  if (!candles || candles.length < 30) return empty;
+
+  const accWindow = candles.slice(-28, -10);
+  const manipWindow = candles.slice(-10);
+  const currentPrice = candles[candles.length - 1].close;
+
+  const accHigh = Math.max(...accWindow.map(c => c.high));
+  const accLow  = Math.min(...accWindow.map(c => c.low));
+  const accRange = accHigh - accLow;
+  const refAtr = atr || (currentPrice * 0.005);
+
+  // Accumulation requires a compressed range
+  if (accRange <= 0 || accRange > refAtr * 4.5) return empty;
+
+  const manipLow  = Math.min(...manipWindow.map(c => c.low));
+  const manipHigh = Math.max(...manipWindow.map(c => c.high));
+  const hasBullFVG = (fvgData?.bullishFVGs?.length || 0) > 0;
+  const hasBearFVG = (fvgData?.bearishFVGs?.length || 0) > 0;
+
+  // Bullish AMD: swept below accumulation low, reclaimed above accLow, with Bullish FVG
+  if (manipLow < accLow && currentPrice > accLow && hasBullFVG) {
+    return {
+      phase: 'DISTRIBUTION_BULLISH',
+      signal: 'BULLISH_AMD_FVG',
+      accHigh,
+      accLow,
+      hasFVG: true,
+      score: 2.2
+    };
+  }
+
+  // Bearish AMD: swept above accumulation high, reclaimed below accHigh, with Bearish FVG
+  if (manipHigh > accHigh && currentPrice < accHigh && hasBearFVG) {
+    return {
+      phase: 'DISTRIBUTION_BEARISH',
+      signal: 'BEARISH_AMD_FVG',
+      accHigh,
+      accLow,
+      hasFVG: true,
+      score: -2.2
+    };
+  }
+
+  return { ...empty, phase: 'ACCUMULATION', accHigh, accLow };
+}
+
+// ============================================================
 // POC (Point of Control) – Highest Volume Price Level
 // The price at which the most volume was traded → strong magnet
 // ============================================================
@@ -911,7 +1023,9 @@ class AIBrain {
       orbLevel: 1.20,        // Opening Range Breakout
       initialBalance: 1.15,  // Initial Balance High/Low extensions
       fvgImbalance: 1.40,    // Fair Value Gap (imbalance fill zones)
-      pocLevel: 0.85         // Point of Control (volume magnet)
+      pocLevel: 0.85,        // Point of Control (volume magnet)
+      liquiditySweepFVG: 1.55, // Strategy 1: Liquidity Sweep + FVG Reversal
+      amdFVG: 1.50             // Strategy 2: Accumulation -> Manipulation -> FVG -> Distribution
     };
 
     this.weights = { ...DEFAULT_WEIGHTS, ...(savedState?.weights || {}) };
@@ -1146,6 +1260,8 @@ class AIBrain {
     const ibData   = sessionOn ? calcInitialBalance(candles) : { ibh: null, ibl: null, ibMid: null, ibBias: 'UNDEFINED' };
     const fvgData  = calcFVG(candles);
     const pocData  = calcPOC(candles);
+    const sweepFvgData = smcOn ? calcLiquiditySweepFVG(candles, smcStructure, fvgData) : { signal: 'NEUTRAL', sweepType: null, sweptLevel: null, hasFVG: false, score: 0 };
+    const amdFvgData   = smcOn ? calcAMDFVG(candles, fvgData, atr14) : { phase: 'NONE', signal: 'NEUTRAL', accHigh: null, accLow: null, hasFVG: false, score: 0 };
 
     const { keyLevelScore, keyLevelSignals } = evaluateKeyLevels(
       currentPrice, pdLevels, sessionLevels, smcStructure,
@@ -1179,16 +1295,25 @@ class AIBrain {
     const bullTrend = adxData.isTrending && adxData.plusDI > adxData.minusDI;
 
     let scoreRSI = 0;
-    if (bearTrend) {
-      if (rsi14 > 70) scoreRSI -= 1.5;
-      else if (rsi14 > 55) scoreRSI -= 0.6;
-    } else if (bullTrend) {
-      if (rsi14 < 30) scoreRSI += 1.5;
-      else if (rsi14 < 45) scoreRSI += 0.6;
-    } else if (rsi14 < 30) scoreRSI += 1.5;
-    else if (rsi14 < 45) scoreRSI += 0.6;
-    else if (rsi14 > 70) scoreRSI -= 1.5;
-    else if (rsi14 > 55) scoreRSI -= 0.6;
+    if (bullTrend) {
+      if (rsi14 > 72) scoreRSI = -3.0; // severe overbought exhaustion - do not chase!
+      else if (rsi14 > 63) scoreRSI = -1.8; // overbought chase
+      else if (rsi14 >= 38 && rsi14 <= 52) scoreRSI = 2.0; // optimal pullback zone in bull trend!
+      else if (rsi14 < 38) scoreRSI = 1.2; // oversold pullback
+      else scoreRSI = 0.5; // healthy zone (52-63)
+    } else if (bearTrend) {
+      if (rsi14 < 28) scoreRSI = 3.0; // severe oversold exhaustion - do not short into bottom!
+      else if (rsi14 < 37) scoreRSI = 1.8; // oversold dump chase
+      else if (rsi14 >= 48 && rsi14 <= 62) scoreRSI = -2.0; // optimal relief bounce zone in bear trend!
+      else if (rsi14 > 62) scoreRSI = -1.2; // overbought bounce
+      else scoreRSI = -0.5; // healthy zone (37-48)
+    } else {
+      // Range-bound / Mean reversion
+      if (rsi14 < 30) scoreRSI = 2.0;
+      else if (rsi14 < 42) scoreRSI = 1.0;
+      else if (rsi14 > 70) scoreRSI = -2.0;
+      else if (rsi14 > 58) scoreRSI = -1.0;
+    }
 
     let scoreMACD = 0;
     if (macdData.bullishCross || (macdData.histogram > 0 && macdData.macd > macdData.signal)) {
@@ -1204,12 +1329,10 @@ class AIBrain {
 
     let scoreBB = 0;
     if (bb) {
-      if (bullTrend && currentPrice <= bb.lower * 1.002) scoreBB += 1.2;
-      else if (bearTrend && currentPrice >= bb.upper * 0.998) scoreBB -= 1.2;
-      else if (!adxData.isTrending) {
-        if (currentPrice <= bb.lower * 1.002) scoreBB += 1.2;
-        else if (currentPrice >= bb.upper * 0.998) scoreBB -= 1.2;
-      }
+      if (currentPrice >= bb.upper) scoreBB = -1.5; // Pierced upper band - overextended
+      else if (currentPrice <= bb.lower) scoreBB = 1.5; // Pierced lower band - overextended
+      else if (bullTrend && currentPrice <= bb.middle * 1.002) scoreBB = 1.2; // Pullback to baseline in bull trend
+      else if (bearTrend && currentPrice >= bb.middle * 0.998) scoreBB = -1.2; // Relief bounce to baseline in bear trend
     }
 
     const scoreVol = isVolumeSurge ? 1.0 : 0.0;
@@ -1244,6 +1367,10 @@ class AIBrain {
     // POC score
     const scorePOC = pocData?.pocScore || 0;
 
+    // Strategy 1 & 2 scores: Liquidity Sweep + FVG and AMD + FVG
+    const scoreSweepFVG = sweepFvgData?.score || 0;
+    const scoreAMDFVG   = amdFvgData?.score || 0;
+
     const buyScore = (
       Math.max(0, scoreEMA)        * this.weights.emaTrend +
       Math.max(0, scoreRSI)        * this.weights.rsiMomentum +
@@ -1259,7 +1386,9 @@ class AIBrain {
       Math.max(0, scoreORB)        * this.weights.orbLevel +
       Math.max(0, scoreIB)         * this.weights.initialBalance +
       Math.max(0, scoreFVG)        * this.weights.fvgImbalance +
-      Math.max(0, scorePOC)        * this.weights.pocLevel
+      Math.max(0, scorePOC)        * this.weights.pocLevel +
+      Math.max(0, scoreSweepFVG)   * this.weights.liquiditySweepFVG +
+      Math.max(0, scoreAMDFVG)     * this.weights.amdFVG
     );
 
     const sellScore = (
@@ -1277,7 +1406,9 @@ class AIBrain {
       Math.max(0, -scoreORB)       * this.weights.orbLevel +
       Math.max(0, -scoreIB)        * this.weights.initialBalance +
       Math.max(0, -scoreFVG)       * this.weights.fvgImbalance +
-      Math.max(0, -scorePOC)       * this.weights.pocLevel
+      Math.max(0, -scorePOC)       * this.weights.pocLevel +
+      Math.max(0, -scoreSweepFVG)  * this.weights.liquiditySweepFVG +
+      Math.max(0, -scoreAMDFVG)    * this.weights.amdFVG
     );
 
     const netScore = buyScore - sellScore;
@@ -1296,7 +1427,9 @@ class AIBrain {
       1.0 * this.weights.orbLevel +
       1.0 * this.weights.initialBalance +
       1.5 * this.weights.fvgImbalance +
-      0.5 * this.weights.pocLevel
+      0.5 * this.weights.pocLevel +
+      (smcOn ? 2.5 * this.weights.liquiditySweepFVG : 0) +
+      (smcOn ? 2.2 * this.weights.amdFVG : 0)
     );
 
     const safeMax = maxPotentialScore > 0 ? maxPotentialScore : 15.0;
@@ -1311,7 +1444,9 @@ class AIBrain {
       (cvdData.deltaTrend !== 'NEUTRAL' ? 5 : 0) +
       (Math.abs(scoreFVG || 0) > 0 ? 8 : 0) +        // FVG hit = high conviction
       (orbData?.isAboveORB || orbData?.isBelowORB ? 7 : 0) +  // ORB breakout
-      (ibData?.ibBias !== 'INSIDE' && ibData?.ibBias !== 'UNDEFINED' ? 5 : 0) // IB directional
+      (ibData?.ibBias !== 'INSIDE' && ibData?.ibBias !== 'UNDEFINED' ? 5 : 0) + // IB directional
+      (Math.abs(scoreSweepFVG || 0) >= 2.0 ? 8 : 0) + // Liquidity Sweep + FVG confirmation
+      (Math.abs(scoreAMDFVG || 0) >= 2.0 ? 8 : 0)     // AMD + FVG distribution confirmation
     );
     opportunityScore = isNaN(opportunityScore) ? 50 : Math.min(100, Math.max(0, opportunityScore));
 
@@ -1348,6 +1483,10 @@ class AIBrain {
     // Add FVG, ORB, IB signals to reasons
     if (fvgData?.fvgScore > 0) primaryReasons.push('📦 Bullish FVG Fill Zone');
     else if (fvgData?.fvgScore < 0) primaryReasons.push('📦 Bearish FVG Fill Zone');
+    if (sweepFvgData?.signal === 'BULLISH_SWEEP_FVG') primaryReasons.push('🎯 Bullish Sweep + FVG Reversal');
+    else if (sweepFvgData?.signal === 'BEARISH_SWEEP_FVG') primaryReasons.push('🎯 Bearish Sweep + FVG Reversal');
+    if (amdFvgData?.signal === 'BULLISH_AMD_FVG') primaryReasons.push('🔄 AMD Bullish Distribution (Acc→Manip→FVG)');
+    else if (amdFvgData?.signal === 'BEARISH_AMD_FVG') primaryReasons.push('🔄 AMD Bearish Distribution (Acc→Manip→FVG)');
     if (orbData?.isAboveORB) primaryReasons.push(`🚀 ORB Breakout ↑`);
     else if (orbData?.isBelowORB) primaryReasons.push(`⬇️ ORB Breakdown`);
     if (vwapData?.vwapBias === 'ABOVE') primaryReasons.push('VWAP Bullish Bias');
@@ -1398,6 +1537,8 @@ class AIBrain {
       ib: ibData,
       fvg: fvgData,
       poc: pocData,
+      sweepFVG: sweepFvgData,
+      amdFVG: amdFvgData,
       smcStructure,
       pdLevels,
       sessionLevels,
@@ -1414,7 +1555,7 @@ class AIBrain {
         short: Math.round((rl.probs[2] || 0) * 100)
       },
       reasons: primaryReasons.length ? primaryReasons.join(' + ') : 'Analyzing / Market Neutral',
-      rawScores: { scoreEMA, scoreRSI, scoreMACD, scoreADX, scoreBB, scoreVol, scoreNN, scoreSMC, scoreCVD, scoreKeyLevels, scoreVWAP, scoreORB, scoreIB, scoreFVG, scorePOC, netScore }
+      rawScores: { scoreEMA, scoreRSI, scoreMACD, scoreADX, scoreBB, scoreVol, scoreNN, scoreSMC, scoreCVD, scoreKeyLevels, scoreVWAP, scoreORB, scoreIB, scoreFVG, scorePOC, scoreSweepFVG, scoreAMDFVG, netScore }
     };
   }
 
@@ -1531,7 +1672,8 @@ class AIBrain {
       const {
         scoreEMA, scoreRSI, scoreMACD, scoreADX, scoreBB, scoreVol,
         scoreNN, scoreSMC, scoreCVD, scoreKeyLevels,
-        scoreVWAP, scoreORB, scoreIB, scoreFVG, scorePOC
+        scoreVWAP, scoreORB, scoreIB, scoreFVG, scorePOC,
+        scoreSweepFVG, scoreAMDFVG
       } = trade.analysis.rawScores;
 
       // Positive reward = winning trade, reinforce contributing signals
@@ -1548,12 +1690,14 @@ class AIBrain {
       if (scoreSMC)        this.weights.smcStructure       = adj(this.weights.smcStructure, scoreSMC);
       if (scoreCVD)        this.weights.cvdPressure        = adj(this.weights.cvdPressure, scoreCVD);
       if (scoreKeyLevels)  this.weights.keyLevels          = adj(this.weights.keyLevels, scoreKeyLevels);
-      // NEW: Learn from VWAP, ORB, IB, FVG, POC performance
+      // NEW: Learn from VWAP, ORB, IB, FVG, POC, Sweep+FVG, AMD+FVG performance
       if (scoreVWAP)       this.weights.vwapBias           = adj(this.weights.vwapBias, scoreVWAP);
       if (scoreORB)        this.weights.orbLevel           = adj(this.weights.orbLevel, scoreORB);
       if (scoreIB)         this.weights.initialBalance     = adj(this.weights.initialBalance, scoreIB);
       if (scoreFVG)        this.weights.fvgImbalance       = adj(this.weights.fvgImbalance, scoreFVG);
       if (scorePOC)        this.weights.pocLevel           = adj(this.weights.pocLevel, scorePOC);
+      if (scoreSweepFVG)   this.weights.liquiditySweepFVG  = adj(this.weights.liquiditySweepFVG, scoreSweepFVG);
+      if (scoreAMDFVG)     this.weights.amdFVG             = adj(this.weights.amdFVG, scoreAMDFVG);
     }
 
     const sight = trade.entrySight || trade.analysis?.entrySight;

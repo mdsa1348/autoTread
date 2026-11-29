@@ -31,10 +31,10 @@ function pricesFromPositionPnl(pos, feeRate) {
 }
 
 class PaperBroker {
-  constructor(initialBalance = 10000, feeRate = 0.001, savedState = null) {
+  constructor(initialBalance = 10000, feeRate = 0.0005, savedState = null) {
     this.initialBalance = initialBalance;
     this.balance = savedState?.balance ?? initialBalance; // Free USDT
-    this.feeRate = feeRate; // 0.1% per trade
+    this.feeRate = feeRate; // 0.05% per trade (realistic Binance futures taker fee)
     this.positions = savedState?.positions || []; // Active open trades
     this.tradeHistory = savedState?.tradeHistory || []; // Completed trades
     this.totalFeesPaid = savedState?.totalFeesPaid || 0;
@@ -61,9 +61,12 @@ class PaperBroker {
       this.dayStamp = today;
       this.dayStartEquity = equityHint || (this.balance);
       this.dayRealizedPnL = 0;
+      const wasTripped = !!this.circuitBroken;
       this.circuitBroken = false;
       this.circuitReason = null;
+      return { rolled: true, wasTripped, today };
     }
+    return { rolled: false, wasTripped: false, today };
   }
 
   tripCircuit(reason) {
@@ -246,19 +249,33 @@ class PaperBroker {
 
   applyPositionPnlTrail(pos, pnlPct) {
     const risk = pos.positionRiskPercent || 1.2;
-    // Step 1: Breakeven lock when profit reaches +1.4% (locks +0.3% to cover all roundtrip fees)
-    if (pnlPct >= 1.4) {
-      const lock = 0.3;
+    const targetTp = pos.tpPnlPercent || 3.0;
+
+    // Step 1: Breakeven lock when profit reaches +1.8%
+    // Locks +0.35% (fully covers fees and slippage, securing profit)
+    // Provides 1.45% cushion for normal trend pullbacks
+    if (pnlPct >= 1.8) {
+      const lock = 0.35;
       if (lock > (pos.slPnlPercent || -risk)) {
         pos.slPnlPercent = lock;
         pos.trailingActivated = true;
       }
     }
-    // Step 2: Once profit reaches +2.2%, trail at a safe distance (pnlPct - 0.7%) to let it run toward the 3.0% TP
-    if (pnlPct >= 2.2) {
-      const lock = Math.max(0.8, pnlPct - 0.7);
+    // Step 2: Active trailing once profit reaches +2.4%
+    // Trails at safe 1.0% distance to avoid getting shaken out on 1m wicks
+    if (pnlPct >= 2.4) {
+      const lock = Math.max(0.8, pnlPct - 1.0);
       if (lock > (pos.slPnlPercent || -risk)) {
         pos.slPnlPercent = lock;
+        pos.trailingActivated = true;
+      }
+    }
+    // Step 3: Approaching target take-profit (>= 2.8% or 90% of TP)
+    // Tighten trail to lock in the bulk of the move without capping upside
+    if (pnlPct >= Math.min(2.8, targetTp * 0.9)) {
+      const tightLock = Math.max(1.8, pnlPct - 0.5);
+      if (tightLock > (pos.slPnlPercent || -risk)) {
+        pos.slPnlPercent = tightLock;
         pos.trailingActivated = true;
       }
     }
@@ -330,12 +347,12 @@ class PaperBroker {
         exitReason = 'Position take-profit';
       } else {
         // Do NOT dump trades on 1m noise ('Thesis faded') — let them reach full SL, Breakeven, or TP!
-        // Only close if trade is held for >6 hours and is dead/negative
+        // Release stale trades if held >4h (240 min) and flat or negative
         const holdMs = pos.entryTime ? (Date.now() - new Date(pos.entryTime).getTime()) : 0;
         const holdMin = holdMs / 60000;
-        if (holdMin >= 360 && pnlPct < -0.8) {
+        if (holdMin >= 240 && pnlPct < 0.2) {
           shouldClose = true;
-          exitReason = 'Stale exit (>6h)';
+          exitReason = holdMin >= 360 ? 'Stale exit (>6h)' : 'Stale exit (>4h flat)';
         }
       }
 

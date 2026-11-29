@@ -12,7 +12,7 @@ const { runBacktest, summarize, aggregate } = require('./backtest');
 
 const app = express();
 const server = http.createServer(app);
-const { DATA_FILE, DATA_BACKUP_FILE, MINUTE_LOG_FILE, ARCHIVE_DIR } = require('./paths');
+const { DATA_FILE, DATA_BACKUP_FILE, MINUTE_LOG_FILE, ARCHIVE_DIR, LARGE_DATA_DIR } = require('./paths');
 const { FiveMinBook } = require('./five_min_forecast');
 const marketContext = require('./market_context');
 const {
@@ -40,29 +40,29 @@ const { WATCHED_COINS } = require('./coins');
 const DEFAULT_SETTINGS = {
   sizingMode: 'PERCENT',
   allocationPercent: 0.08,
-  fixedTradeAmountUSD: 10.0,
+  fixedTradeAmountUSD: 200,
   riskMode: 'PERCENT',
   maxRiskPerTradePercent: 0.01,
-  fixedRiskUSD: 1.0,
-  maxPositions: 10,
-  minConfidence: 62,
-  minOpportunityScore: 65,
+  fixedRiskUSD: 10,
+  maxPositions: 8,
+  minConfidence: 65,
+  minOpportunityScore: 68,
   slMultiplier: 1.8,
-  tpMultiplier: 3.0,
+  tpMultiplier: 2.6,
   slMode: 'POSITION',
-  positionStopPercent: 1.2,
-  positionTpPercent: 3.0,
+  positionStopPercent: 1.5,
+  positionTpPercent: 3.5,
   mtfStrictness: '5m_15m_1h',
-  chopCooldownMins: 5,
-  slCooldownMins: 15,
+  chopCooldownMins: 10,
+  slCooldownMins: 30,
   stopAndReverse: false,
   usePDHPDL: true,
   useSessionLevels: true,
   smcEnabled: true,
   qualityMode: true,
   tradeLiquidHoursOnly: false,
-  maxSameDirection: 8,
-  maxDailyLossPercent: 4
+  maxSameDirection: 4,
+  maxDailyLossPercent: 3
 };
 
 const cooldownMap = {};
@@ -136,16 +136,18 @@ function applyQualityCaps(s) {
     next.maxPositions = Math.min(25, Math.max(1, Number(next.maxPositions) || 25));
     return next;
   }
-  next.maxPositions = Math.min(20, Math.max(1, Number(next.maxPositions) || 10));
-  next.maxSameDirection = Math.min(15, Math.max(1, Number(next.maxSameDirection) || 8));
+  next.allocationPercent = Math.min(0.12, Math.max(0.02, Number(next.allocationPercent) || 0.08));
+  next.maxRiskPerTradePercent = Math.min(0.02, Math.max(0.005, Number(next.maxRiskPerTradePercent) || 0.01));
+  next.maxPositions = Math.min(10, Math.max(1, Number(next.maxPositions) || 8));
+  next.maxSameDirection = Math.min(5, Math.max(1, Number(next.maxSameDirection) || 4));
   next.stopAndReverse = false;
-  next.minConfidence = Math.min(Math.max(Number(next.minConfidence) || 62, 55), 85);
-  next.minOpportunityScore = Math.min(Math.max(Number(next.minOpportunityScore) || 65, 58), 90);
-  next.chopCooldownMins = Math.min(Math.max(Number(next.chopCooldownMins) || 5, 2), 20);
-  next.slCooldownMins = Math.min(Math.max(Number(next.slCooldownMins) || 15, 5), 60);
+  next.minConfidence = Math.min(Math.max(Number(next.minConfidence) || 65, 60), 85);
+  next.minOpportunityScore = Math.min(Math.max(Number(next.minOpportunityScore) || 68, 62), 90);
+  next.chopCooldownMins = Math.min(Math.max(Number(next.chopCooldownMins) || 10, 5), 30);
+  next.slCooldownMins = Math.min(Math.max(Number(next.slCooldownMins) || 30, 15), 120);
   next.slMode = 'POSITION';
-  next.positionStopPercent = Math.min(Math.max(Number(next.positionStopPercent) || 1.2, 0.8), 3);
-  next.positionTpPercent = Math.min(Math.max(Number(next.positionTpPercent) || 3.0, 1.5), 6);
+  next.positionStopPercent = Math.min(Math.max(Number(next.positionStopPercent) || 1.5, 1.0), 3.0);
+  next.positionTpPercent = Math.min(Math.max(Number(next.positionTpPercent) || 3.5, 2.0), 6.0);
   if (!next.mtfStrictness || next.mtfStrictness === 'any') next.mtfStrictness = '5m_15m_1h';
   return next;
 }
@@ -153,10 +155,10 @@ function applyQualityCaps(s) {
 let settings = applyQualityCaps({ ...DEFAULT_SETTINGS, ...(savedState.settings || {}) });
 if (settings.qualityMode === undefined) settings.qualityMode = true;
 if (settings.tradeLiquidHoursOnly === undefined) settings.tradeLiquidHoursOnly = false;
-if (settings.maxSameDirection === undefined) settings.maxSameDirection = 8;
-if (settings.maxDailyLossPercent === undefined) settings.maxDailyLossPercent = 4;
-if (settings.positionStopPercent === undefined) settings.positionStopPercent = 1.2;
-if (settings.positionTpPercent === undefined) settings.positionTpPercent = 3.0;
+if (settings.maxSameDirection === undefined) settings.maxSameDirection = 4;
+if (settings.maxDailyLossPercent === undefined) settings.maxDailyLossPercent = 3;
+if (settings.positionStopPercent === undefined) settings.positionStopPercent = 1.5;
+if (settings.positionTpPercent === undefined) settings.positionTpPercent = 3.5;
 settings.slMode = 'POSITION';
 settings = applyQualityCaps(settings);
 const ai = new AIBrain(savedState.ai);
@@ -167,7 +169,7 @@ if (exchange.TRADING_MODE === 'live') {
 
 const broker = exchange.TRADING_MODE === 'live'
   ? new LiveBroker(savedState.broker)
-  : new PaperBroker(10000, 0.001, savedState.broker);
+  : new PaperBroker(10000, 0.0005, savedState.broker);
 if (!broker.live) broker.maxDailyLossPercent = settings.maxDailyLossPercent;
 
 const marketCache = {};
@@ -175,6 +177,7 @@ const minuteBook = new MinuteBook();
 minuteBook.load(MINUTE_LOG_FILE);
 const fiveMinBook = new FiveMinBook(savedState.fiveMin || null);
 let isBotActive = exchange.TRADING_MODE !== 'live';
+let pausedByCircuit = false;
 let tickInFlight = false;
 let tickStartTime = 0;
 let posTickInFlight = false;
@@ -388,11 +391,37 @@ function allClosedTrades() {
   return (broker.tradeHistory || []).map(slimClosedTrade);
 }
 
+function getDailyStats() {
+  const history = broker.tradeHistory || [];
+  const byDay = {};
+  for (const t of history) {
+    const day = (t.exitTime || t.entryTime || '').slice(0, 10);
+    if (!day) continue;
+    if (!byDay[day]) {
+      byDay[day] = { day, count: 0, wins: 0, losses: 0, netProfit: 0, fees: 0, invested: 0 };
+    }
+    const d = byDay[day];
+    d.count++;
+    if (Number(t.netProfit) > 0) d.wins++;
+    else d.losses++;
+    d.netProfit += (Number(t.netProfit) || 0);
+    d.fees += (Number(t.totalFees) || 0);
+    d.invested += (Number(t.investedUSDT) || 0);
+  }
+  const days = Object.values(byDay).sort((a, b) => b.day.localeCompare(a.day));
+  for (const d of days) {
+    d.winRate = d.count ? Math.round((d.wins / d.count) * 100) : 0;
+    d.netProfit = Number(d.netProfit.toFixed(2));
+    d.fees = Number(d.fees.toFixed(2));
+  }
+  return days;
+}
+
 function qualityBlock(analysis, side) {
   if (settings.qualityMode === false) return null;
   if (!isLiquidSession()) return 'Outside London/NY hours';
   const dir = side === 'SHORT' ? 'SHORT' : 'LONG';
-  const maxSame = Math.min(effectiveMaxPositions(), Number(settings.maxSameDirection) || 8);
+  const maxSame = Math.min(effectiveMaxPositions(), Number(settings.maxSameDirection) || 4);
   if (broker.positions.filter(p => p.side === dir).length >= maxSame) {
     return `Max ${maxSame} ${dir} book`;
   }
@@ -404,14 +433,38 @@ function qualityBlock(analysis, side) {
   const m5 = analysis.mtf && analysis.mtf['5m'];
   const m15 = analysis.mtf && analysis.mtf['15m'];
   const h1 = analysis.mtf && analysis.mtf['1h'];
+  const h4 = analysis.mtf && analysis.mtf['4h'];
 
-  // Trend-alignment enforcement: never short against 15m/1h bull trend, never long against 15m/1h bear trend
+  // Trend-alignment enforcement: never short against 15m/1h/4h bull trend, never long against 15m/1h/4h bear trend
   if (dir === 'SHORT') {
+    if (h4 === 'BULLISH') return '4h Bullish — cannot short against macro uptrend';
     if (m15 === 'BULLISH' || h1 === 'BULLISH') return '15m/1h Bullish — cannot short against higher timeframe';
     if (m5 === 'BULLISH') return '5m is Bullish — cannot short against momentum';
   } else if (dir === 'LONG') {
+    if (h4 === 'BEARISH') return '4h Bearish — cannot long against macro downtrend';
     if (m15 === 'BEARISH' || h1 === 'BEARISH') return '15m/1h Bearish — cannot long against higher timeframe';
     if (m5 === 'BEARISH') return '5m is Bearish — cannot long against momentum';
+  }
+
+  // Momentum exhaustion guard: NEVER buy overbought peaks or short oversold bottoms!
+  const rsi = analysis.rsi;
+  if (typeof rsi === 'number') {
+    if (dir === 'LONG' && rsi >= 62) {
+      return `RSI Overbought (${rsi.toFixed(1)}) — wait for pullback, avoid buying peak`;
+    }
+    if (dir === 'SHORT' && rsi <= 38) {
+      return `RSI Oversold (${rsi.toFixed(1)}) — wait for relief bounce, avoid shorting bottom`;
+    }
+  }
+
+  // Bollinger Band overextension guard
+  if (analysis.bb && px > 0) {
+    if (dir === 'LONG' && px >= analysis.bb.upper * 1.001) {
+      return 'Price extended at/above Upper Bollinger Band';
+    }
+    if (dir === 'SHORT' && px <= analysis.bb.lower * 0.999) {
+      return 'Price extended at/below Lower Bollinger Band';
+    }
   }
 
   const f5 = analysis.fiveMin;
@@ -442,18 +495,18 @@ function qualityBlock(analysis, side) {
 }
 
 function effectiveMaxPositions() {
-  return Math.min(20, Math.max(1, Number(settings.maxPositions) || 10));
+  return Math.min(8, Math.max(1, Number(settings.maxPositions) || 6));
 }
 
 function effectiveThresholds() {
-  const conf = Math.max(30, Math.min(90, Number(settings.minConfidence) || 62));
-  const opp = Math.max(30, Math.min(90, Number(settings.minOpportunityScore) || 65));
+  const conf = Math.max(30, Math.min(90, Number(settings.minConfidence) || 65));
+  const opp = Math.max(30, Math.min(90, Number(settings.minOpportunityScore) || 68));
   if (settings.qualityMode === false) {
     return { minConfidence: conf, minOpportunity: opp };
   }
   return {
-    minConfidence: Math.max(conf, 60),
-    minOpportunity: Math.max(opp, 62)
+    minConfidence: Math.max(conf, 65),
+    minOpportunity: Math.max(opp, 68)
   };
 }
 
@@ -559,6 +612,20 @@ async function marketTradingTick() {
     await newsFeed.refreshNews();
   } catch (e) {
     /* non-fatal — stale cache kept */
+  }
+
+  // Check day rollover and auto-resume if paused by daily circuit breaker
+  if (typeof broker.rollDayIfNeeded === 'function') {
+    const roll = broker.rollDayIfNeeded(broker.balance);
+    if (roll && roll.rolled) {
+      console.log(`[DAY] UTC day rolled to ${roll.today}. Day realized PnL reset to 0.`);
+      if (pausedByCircuit) {
+        isBotActive = true;
+        pausedByCircuit = false;
+        console.log(`[RISK] Auto-resumed AI bot for new trading day ${roll.today}.`);
+        persistState();
+      }
+    }
   }
 
   for (let i = 0; i < WATCHED_COINS.length; i += batchSize) {
@@ -668,6 +735,7 @@ async function marketTradingTick() {
     }));
 
     if (broker.circuitBroken) {
+      pausedByCircuit = true;
       isBotActive = false;
       if (typeof broker.flattenAll === 'function') {
         await broker.flattenAll(ai, currentPrices);
@@ -823,6 +891,7 @@ app.get('/api/state', async (req, res) => {
     portfolio,
     positions: broker.positions,
     tradeHistory: allClosedTrades(),
+    dailyStats: getDailyStats(),
     tradeHistoryDays: null,
     tradeHistorySaved: (broker.tradeHistory || []).length,
     aiMetrics: ai.exportState(),
@@ -918,6 +987,7 @@ app.post('/api/bot/toggle', requireControl, (req, res) => {
     broker.circuitBroken = false;
     broker.circuitReason = null;
     broker.dayRealizedPnL = 0;
+    pausedByCircuit = false;
   }
   isBotActive = !isBotActive;
   persistState();
@@ -1007,6 +1077,39 @@ app.post('/api/backtest', requireControl, (req, res) => {
       console.error('[BACKTEST] failed:', err.message);
     })
     .finally(() => { backtestRunning = false; });
+});
+
+app.get('/api/compare', (req, res) => {
+  const reportPath = path.join(LARGE_DATA_DIR, 'compare_report.json');
+  if (fs.existsSync(reportPath)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+      return res.json({ success: true, report: data });
+    } catch (e) {
+      return res.status(500).json({ success: false, error: e.message });
+    }
+  }
+  res.status(404).json({ success: false, message: 'No comparison report generated yet. Run npm run compare or POST /api/compare' });
+});
+
+let compareRunning = false;
+app.post('/api/compare', (req, res) => {
+  if (compareRunning) {
+    return res.status(409).json({ success: false, error: 'Comparison backtest is already running' });
+  }
+  compareRunning = true;
+  res.json({ success: true, message: 'Comparison run started in background. Refresh /api/compare in ~10 seconds.' });
+  const { runComparison } = require('./backtest_compare');
+  runComparison()
+    .then(() => {
+      console.log('[COMPARE] Manual run completed successfully');
+    })
+    .catch((err) => {
+      console.error('[COMPARE] Error during manual run:', err.message);
+    })
+    .finally(() => {
+      compareRunning = false;
+    });
 });
 
 function shutdownPersist(signal) {

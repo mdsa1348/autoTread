@@ -18,8 +18,10 @@
  */
 
 const CRYPTOPANIC_RSS = 'https://cryptopanic.com/api/v1/posts/?auth_token=&public=true&format=json';
-// CryptoPanic free public endpoint (no auth token = 60 req/day — ample for our cadence)
+// CryptoPanic free public endpoint (often Cloudflare protected)
 const CRYPTOPANIC_PUBLIC = 'https://cryptopanic.com/api/v1/posts/?public=true&format=json';
+// CoinTelegraph RSS (reliable public feed without Cloudflare block)
+const COINTELEGRAPH_RSS  = 'https://cointelegraph.com/rss';
 const COINGECKO_TRENDING  = 'https://api.coingecko.com/api/v3/search/trending';
 const GITHUB_API          = 'https://api.github.com/search/repositories?q=crypto+trading+bot&sort=stars&per_page=5';
 const FNG_HISTORY_URL     = 'https://api.alternative.me/fng/?limit=7'; // 7-day FNG
@@ -109,24 +111,67 @@ async function getJson(url, timeoutMs = 8000, headers = {}) {
   }
 }
 
-// ── 1. CryptoPanic headlines ──────────────────────────────────────────────────
+// ── 1. Headlines aggregator (CoinTelegraph RSS primary + CryptoPanic fallback) ──
 async function refreshHeadlines() {
+  const fresh = [];
+
+  // 1a. Try CoinTelegraph RSS (unblocked, real-time)
   try {
-    const data = await getJson(CRYPTOPANIC_PUBLIC, 6000);
-    const results = data?.results || [];
-    const fresh = [];
-    for (const item of results.slice(0, 30)) {
-      const title = item.title || item.headline || '';
-      const score = scoreHeadline(title);
-      const sym = extractSymbol(title);
-      fresh.push({
-        title: title.slice(0, 120),
-        symbol: sym,
-        score,
-        publishedAt: item.published_at || item.created_at || null,
-        source: 'cryptopanic'
-      });
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(COINTELEGRAPH_RSS, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoTread/1.0' }
+    });
+    clearTimeout(t);
+    if (res.ok) {
+      const xml = await res.text();
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+      for (const m of items.slice(0, 30)) {
+        const block = m[1];
+        const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+        const title = (titleMatch ? titleMatch[1] : '').trim();
+        if (!title) continue;
+        const dateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+        const publishedAt = dateMatch ? new Date(dateMatch[1]).toISOString() : new Date().toISOString();
+        const score = scoreHeadline(title);
+        const sym = extractSymbol(title);
+        fresh.push({
+          title: title.slice(0, 140),
+          symbol: sym,
+          score,
+          publishedAt,
+          source: 'cointelegraph'
+        });
+      }
     }
+  } catch (err) {
+    /* fallback to cryptopanic */
+  }
+
+  // 1b. If RSS returned nothing, try CryptoPanic
+  if (!fresh.length) {
+    try {
+      const data = await getJson(CRYPTOPANIC_PUBLIC, 6000);
+      const results = data?.results || [];
+      for (const item of results.slice(0, 30)) {
+        const title = item.title || item.headline || '';
+        const score = scoreHeadline(title);
+        const sym = extractSymbol(title);
+        fresh.push({
+          title: title.slice(0, 140),
+          symbol: sym,
+          score,
+          publishedAt: item.published_at || item.created_at || null,
+          source: 'cryptopanic'
+        });
+      }
+    } catch (e) {
+      /* rate-limit or cloudflare */
+    }
+  }
+
+  if (fresh.length) {
     cache.headlines = fresh;
 
     // Aggregate per symbol
@@ -138,7 +183,6 @@ async function refreshHeadlines() {
       entry.count++;
       cache.symbolScores[h.symbol] = entry;
     }
-    // Add timestamp
     for (const sym of Object.keys(cache.symbolScores)) {
       cache.symbolScores[sym].t = Date.now();
       cache.symbolScores[sym].avg = cache.symbolScores[sym].score / cache.symbolScores[sym].count;
@@ -149,8 +193,6 @@ async function refreshHeadlines() {
     cache.globalScore = allScores.length
       ? allScores.reduce((a, b) => a + b, 0) / allScores.length
       : 0;
-  } catch (e) {
-    /* keep last; CryptoPanic occasionally rate-limits */
   }
 }
 
@@ -296,6 +338,7 @@ function snapshot() {
     fngTrend: cache.fngTrend,
     githubTrend: cache.githubTrend,
     headlineCount: cache.headlines.length,
+    headlines: cache.headlines.slice(0, 10),
     updatedAt: cache.updatedAt
   };
 }

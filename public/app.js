@@ -140,6 +140,7 @@ async function fetchStateAndUpdate() {
 
     renderRuntimeBanner(runtimeInfo, data);
     renderTopbarAndKPIs(data);
+    renderDailyStats(data.dailyStats || data.tradeHistory);
     renderPerformance(data);
     renderCoinList(data.marketData, data.opportunities);
     const scannerTitle = document.getElementById('scannerTitle');
@@ -150,7 +151,7 @@ async function fetchStateAndUpdate() {
     renderActiveChart(data.marketData[activeSymbol]);
     renderAIBrain(data.aiMetrics, data.marketData[activeSymbol], data.fiveMinForecast);
     renderFiveMinForecast(data.fiveMinForecast, data.marketData[activeSymbol]);
-    renderMarketContext(data.marketContext, data.marketData[activeSymbol]);
+    renderMarketContext(data.marketContext, data.marketData[activeSymbol], data.newsFeed);
     renderPositions(data.positions, data.marketData);
     renderHistory(data.tradeHistory, data.tradeHistorySaved || (data.tradeHistory || []).length);
   } catch (err) {
@@ -631,7 +632,77 @@ function renderFiveMinForecast(book, coinData) {
   }).join('');
 }
 
-function renderMarketContext(ctx, coinData) {
+function renderDailyStats(dailyStatsOrHistory) {
+  const container = document.getElementById('dailyStatsContainer');
+  const todayHighlight = document.getElementById('todayHighlight');
+  if (!container) return;
+
+  let days = [];
+  if (Array.isArray(dailyStatsOrHistory) && dailyStatsOrHistory.length && dailyStatsOrHistory[0].day) {
+    days = dailyStatsOrHistory;
+  } else if (Array.isArray(dailyStatsOrHistory)) {
+    const byDay = {};
+    for (const t of dailyStatsOrHistory) {
+      const d = (t.exitTime || t.entryTime || '').slice(0, 10);
+      if (!d) continue;
+      if (!byDay[d]) byDay[d] = { day: d, count: 0, wins: 0, losses: 0, netProfit: 0, fees: 0 };
+      byDay[d].count++;
+      if (Number(t.netProfit) > 0) byDay[d].wins++;
+      else byDay[d].losses++;
+      byDay[d].netProfit += (Number(t.netProfit) || 0);
+      byDay[d].fees += (Number(t.totalFees) || 0);
+    }
+    days = Object.values(byDay).sort((a, b) => b.day.localeCompare(a.day));
+    days.forEach(d => {
+      d.winRate = d.count ? Math.round((d.wins / d.count) * 100) : 0;
+      d.netProfit = Number(d.netProfit.toFixed(2));
+    });
+  }
+
+  if (!days.length) {
+    container.innerHTML = '<div style="color: #8a99ad; font-size: 13px; padding: 6px 0;">No closed trade history yet.</div>';
+    if (todayHighlight) todayHighlight.textContent = 'Today: $0.00 (0 trades)';
+    return;
+  }
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const today = days.find(d => d.day === todayStr) || { day: todayStr, netProfit: 0, count: 0, wins: 0, losses: 0, winRate: 0 };
+  if (todayHighlight) {
+    const isTodayPos = today.netProfit >= 0;
+    const sign = isTodayPos ? '+' : '';
+    todayHighlight.innerHTML = `Today (${todayStr}): <span class="${isTodayPos ? 'text-success' : 'text-danger'}">${sign}$${Number(today.netProfit).toFixed(2)} (${today.wins}W / ${today.losses}L · ${today.winRate}%)</span>`;
+  }
+
+  container.innerHTML = days.slice(0, 12).map(d => {
+    const isPos = d.netProfit >= 0;
+    const isToday = d.day === todayStr;
+    const sign = isPos ? '+' : '';
+    const borderColor = isToday ? '#00f2fe' : (isPos ? 'rgba(0, 230, 118, 0.25)' : 'rgba(255, 23, 68, 0.25)');
+    const bg = isToday ? 'rgba(0, 242, 254, 0.08)' : 'rgba(17, 24, 39, 0.6)';
+    const pnlColor = isPos ? '#00e676' : '#ff1744';
+
+    return `
+      <div style="flex: 0 0 auto; min-width: 155px; background: ${bg}; border: 1px solid ${borderColor}; border-radius: 8px; padding: 10px 14px; font-family: var(--font-sans);">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+          <span style="font-size: 11px; font-weight: 700; color: ${isToday ? '#00f2fe' : '#8a99ad'}; text-transform: uppercase;">
+            ${isToday ? 'Today · ' + d.day.slice(5) : d.day}
+          </span>
+          <span style="font-size: 11px; padding: 1px 6px; border-radius: 4px; background: rgba(255,255,255,0.08); color: #c4d1db;">
+            ${d.winRate}% WR
+          </span>
+        </div>
+        <div style="font-size: 16px; font-weight: 700; color: ${pnlColor}; letter-spacing: -0.3px;">
+          ${sign}$${Number(d.netProfit).toFixed(2)}
+        </div>
+        <div style="font-size: 11px; color: #8a99ad; margin-top: 3px;">
+          ${d.wins}W / ${d.losses}L (${d.count} trades)
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderMarketContext(ctx, coinData, newsFeed) {
   const el = document.getElementById('marketContextLine');
   if (!el) return;
   if (!ctx) {
@@ -650,8 +721,13 @@ function renderMarketContext(ctx, coinData) {
     fund ? `fund ${fund.ratePct}%` : 'fund --',
     ls ? `L/S ${(ls.longRatio * 100).toFixed(0)}/${((ls.shortRatio || 0) * 100).toFixed(0)}` : 'L/S --'
   ];
+  if (newsFeed) {
+    const nHead = newsFeed.headlineCount || 0;
+    const gScore = newsFeed.globalScore != null ? (newsFeed.globalScore > 0 ? '+' + Number(newsFeed.globalScore).toFixed(1) : Number(newsFeed.globalScore).toFixed(1)) : '0';
+    bits.push(`News Sentiment: ${gScore} (${nHead} live headlines)`);
+  }
   if (votes) {
-    bits.push(`votes FUND=${votes.FUND} LSR=${votes.LSR} FNG=${votes.FNG} BTC=${votes.BTC}`);
+    bits.push(`votes FUND=${votes.FUND} LSR=${votes.LSR} FNG=${votes.FNG} BTC=${votes.BTC}${votes.NEWS ? ` NEWS=${votes.NEWS}` : ''}`);
   }
   el.textContent = `Context: ${bits.join(' · ')}`;
 }
@@ -997,11 +1073,34 @@ async function setCustomBalance() {
 }
 
 async function toggleBot() {
-  const res = await fetch('/api/bot/toggle', { method: 'POST', headers: apiHeaders() });
-  if (res.status === 401) return alert('Control token rejected. Open Settings and paste CONTROL_TOKEN.');
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) return alert(data.error || 'Toggle failed');
-  fetchStateAndUpdate();
+  const btn = document.getElementById('toggleBotBtn');
+  const originalText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.style.opacity = '0.6';
+    btn.textContent = 'Updating...';
+  }
+  try {
+    const res = await fetch('/api/bot/toggle', { method: 'POST', headers: apiHeaders() });
+    if (res.status === 401) {
+      alert('Control token rejected. Open Settings and paste CONTROL_TOKEN.');
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      alert(data.error || 'Toggle failed');
+      return;
+    }
+    await fetchStateAndUpdate();
+  } catch (err) {
+    alert('Error connecting to bot: ' + err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.style.opacity = '1';
+      btn.textContent = originalText;
+    }
+  }
 }
 
 async function resetDemo() {
