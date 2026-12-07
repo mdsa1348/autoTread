@@ -9,6 +9,8 @@ const exchange = require('./exchange');
 const exchangeCcxt = require('./exchange_ccxt');   // multi-exchange via CCXT
 const newsFeed = require('./news_feed');            // live news + sentiment feed
 const { runBacktest, summarize, aggregate } = require('./backtest');
+const { metaFilter } = require('./meta_filter');
+const { SwingScanner } = require('./swing');
 
 const app = express();
 const server = http.createServer(app);
@@ -62,7 +64,18 @@ const DEFAULT_SETTINGS = {
   qualityMode: true,
   tradeLiquidHoursOnly: false,
   maxSameDirection: 4,
-  maxDailyLossPercent: 3
+  maxDailyLossPercent: 3,
+  metaEnabled: true,      // trade-win filter gate (only blocks once a model passed holdout validation)
+  metaThreshold: 0,       // 0 = use the validated threshold; 35-80 = manual win-probability cut-off (%)
+  // Swing mode (4h entries, paper only). Intraday 5m entries showed no edge before fees, so they are off by default.
+  intradayEnabled: false,
+  swingEnabled: true,
+  swingAllowLongs: false,
+  swingMaxPositions: 4,
+  swingAllocationPercent: 0.08,
+  swingStopPercent: 3,
+  swingTpPercent: 6,
+  swingMaxHoldHours: 72
 };
 
 const cooldownMap = {};
@@ -749,6 +762,7 @@ async function marketTradingTick() {
     console.log('[NET] Offline — holding book, no new entries until internet returns');
     return;
   }
+  if (settings.intradayEnabled !== true) return; // 5m/1m entries have no measured edge; swing mode trades instead
 
   candidates.sort((a, b) => (b.analysis.opportunityScore || 0) - (a.analysis.opportunityScore || 0));
   const maxNew = Math.min(5, Math.max(2, effectiveMaxPositions() - broker.positions.length));
@@ -761,6 +775,15 @@ async function marketTradingTick() {
     if (blocked) {
       if (marketCache[c.symbol]) marketCache[c.symbol].entryBlock = blocked;
       skip.quality[blocked] = (skip.quality[blocked] || 0) + 1;
+      continue;
+    }
+    const metaBlock = metaFilter.gate(c.analysis, c.side, {
+      enabled: settings.metaEnabled !== false,
+      thresholdOverride: settings.metaThreshold > 0 ? settings.metaThreshold / 100 : null
+    });
+    if (metaBlock) {
+      if (marketCache[c.symbol]) marketCache[c.symbol].entryBlock = metaBlock;
+      skip.quality[metaBlock.startsWith('Meta') ? 'meta' : 'sideGuard'] = (skip.quality[metaBlock.startsWith('Meta') ? 'meta' : 'sideGuard'] || 0) + 1;
       continue;
     }
     if (c.analysis && !c.analysis.entrySight) {
@@ -804,11 +827,42 @@ async function guardedTick() {
   }
 }
 
+let swingScanner = null;
+function startSwing() {
+  swingScanner = new SwingScanner({
+    ai, broker,
+    getSettings: () => settings,
+    fetchKlines: (sym, interval, limit) => exchange.fetchKlines(sym, interval, limit),
+    isActive: () => isBotActive,
+    isOnline: () => netOnline,
+    isPaper: () => exchange.TRADING_MODE !== 'live',
+    tradeOptions: tradeOptionsFromSettings
+  });
+  swingScanner.start();
+}
+
+async function initMetaFilter() {
+  try {
+    await metaFilter.init();
+    // Seed the dataset from every stored trade history we still have (deduped by trade id).
+    let added = metaFilter.importHistory(broker.tradeHistory || []);
+    const backup = tryParseJsonFile(DATA_BACKUP_FILE);
+    added += metaFilter.importHistory(backup?.broker?.tradeHistory || []);
+    if (added) console.log(`[META] imported ${added} historical trades into the training set (total ${metaFilter.dataset.length})`);
+    const run = () => metaFilter.retrain().catch(e => console.error('[META] retrain error:', e.message));
+    setTimeout(run, 90 * 1000);                    // shortly after boot
+    setInterval(run, 6 * 60 * 60 * 1000);          // then every 6h; promotion only if holdout beats champion
+  } catch (err) {
+    console.error('[META] init failed (filter disabled this run):', err.message);
+  }
+}
+
 (async () => {
   while (true) {
     try {
       await exchange.waitForInternet('boot');
       await ai.ready();
+      await initMetaFilter();
       if (exchange.TRADING_MODE === 'live') {
         console.log('======================================================');
         console.log('LIVE MODE', exchange.USE_TESTNET ? '(FUTURES TESTNET)' : '(FUTURES REAL MONEY)');
@@ -820,6 +874,7 @@ async function guardedTick() {
       await backfill1mHistory();
       startKlineSocket();
       startStoredReplay();
+      startSwing();
       await manageOpenPositions();
       await guardedTick();
       netOnline = true;
@@ -943,6 +998,19 @@ app.get('/api/settings', (req, res) => {
   res.json(settings);
 });
 
+app.get('/api/swing', (req, res) => {
+  res.json(swingScanner ? swingScanner.status() : { enabled: false, note: 'scanner not started yet' });
+});
+
+app.get('/api/meta', (req, res) => {
+  res.json(metaFilter.status());
+});
+
+app.post('/api/meta/retrain', requireControl, async (req, res) => {
+  const report = await metaFilter.retrain();
+  res.json({ report, status: metaFilter.status() });
+});
+
 app.post('/api/settings', requireControl, (req, res) => {
   const n = req.body;
   settings = {
@@ -970,7 +1038,17 @@ app.post('/api/settings', requireControl, (req, res) => {
     qualityMode:            n.qualityMode !== undefined ? Boolean(n.qualityMode) : settings.qualityMode,
     tradeLiquidHoursOnly:   n.tradeLiquidHoursOnly !== undefined ? Boolean(n.tradeLiquidHoursOnly) : settings.tradeLiquidHoursOnly,
     maxSameDirection:       Math.max(1, Math.min(20, parseInt(n.maxSameDirection || settings.maxSameDirection || 8))),
-    maxDailyLossPercent:    Math.max(1, Math.min(15, parseFloat(n.maxDailyLossPercent || settings.maxDailyLossPercent || 4)))
+    maxDailyLossPercent:    Math.max(1, Math.min(15, parseFloat(n.maxDailyLossPercent || settings.maxDailyLossPercent || 4))),
+    metaEnabled:            n.metaEnabled !== undefined ? Boolean(n.metaEnabled) : settings.metaEnabled !== false,
+    metaThreshold:          n.metaThreshold !== undefined ? Math.max(0, Math.min(80, parseFloat(n.metaThreshold) || 0)) : (settings.metaThreshold || 0),
+    intradayEnabled:        n.intradayEnabled !== undefined ? Boolean(n.intradayEnabled) : settings.intradayEnabled === true,
+    swingEnabled:           n.swingEnabled !== undefined ? Boolean(n.swingEnabled) : settings.swingEnabled !== false,
+    swingAllowLongs:        n.swingAllowLongs !== undefined ? Boolean(n.swingAllowLongs) : settings.swingAllowLongs === true,
+    swingMaxPositions:      Math.max(1, Math.min(8, parseInt(n.swingMaxPositions || settings.swingMaxPositions || 4))),
+    swingAllocationPercent: Math.max(0.01, Math.min(0.20, parseFloat(n.swingAllocationPercent || settings.swingAllocationPercent || 0.08))),
+    swingStopPercent:       Math.max(1, Math.min(3, parseFloat(n.swingStopPercent || settings.swingStopPercent || 3))),
+    swingTpPercent:         Math.max(2, Math.min(6, parseFloat(n.swingTpPercent || settings.swingTpPercent || 6))),
+    swingMaxHoldHours:      Math.max(4, Math.min(240, parseFloat(n.swingMaxHoldHours || settings.swingMaxHoldHours || 72)))
   };
   if (broker && !broker.live) broker.maxDailyLossPercent = settings.maxDailyLossPercent;
   settings = applyQualityCaps(settings);

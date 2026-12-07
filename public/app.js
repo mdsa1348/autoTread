@@ -138,9 +138,42 @@ async function fetchStateAndUpdate() {
       return;
     }
 
+    lastState = data;
     renderRuntimeBanner(runtimeInfo, data);
     renderTopbarAndKPIs(data);
+    renderVisibleTab(data);
+  } catch (err) {
+    console.error('Fetch state error:', err);
+  }
+}
+
+let lastState = null;
+let historySig = '';
+function currentTab() {
+  const a = document.querySelector('.tab-btn.active');
+  return a ? a.dataset.tab : 'tabPositions';
+}
+// Only the visible tab is rendered: re-rendering 800 history rows + charts every 3s froze tab switching.
+function renderVisibleTab(data, force) {
+  const tab = currentTab();
+  if (tab === 'tabPositions') {
+    renderPositions(data.positions, data.marketData);
+  } else if (tab === 'tabHistory') {
+    const h = data.tradeHistory || [];
+    const sig = h.length + '|' + (h[0] && (h[0].id || h[0].exitTime)) + '|' + (data.tradeHistorySaved || '');
+    if (force || sig !== historySig) { historySig = sig; renderHistory(h, data.tradeHistorySaved || h.length); }
+  } else if (tab === 'tabResults') {
     renderDailyStats(data.dailyStats || data.tradeHistory);
+    renderPerformance(data);
+  } else if (tab === 'tabMarket') {
+    renderMarketTab(data);
+  }
+  const pb = document.getElementById('tabBadgePos'); if (pb) pb.textContent = (data.positions || []).length;
+  const hb = document.getElementById('tabBadgeHist'); if (hb) hb.textContent = data.tradeHistorySaved || (data.tradeHistory || []).length;
+}
+
+function renderMarketTab(data) {
+  {
     renderPerformance(data);
     renderCoinList(data.marketData, data.opportunities);
     const scannerTitle = document.getElementById('scannerTitle');
@@ -153,9 +186,6 @@ async function fetchStateAndUpdate() {
     renderFiveMinForecast(data.fiveMinForecast, data.marketData[activeSymbol]);
     renderMarketContext(data.marketContext, data.marketData[activeSymbol], data.newsFeed);
     renderPositions(data.positions, data.marketData);
-    renderHistory(data.tradeHistory, data.tradeHistorySaved || (data.tradeHistory || []).length);
-  } catch (err) {
-    console.error('Fetch state error:', err);
   }
 }
 
@@ -900,6 +930,14 @@ function fillSettingsModalForm(settingsObj) {
     setText('confVal', (s.minConfidence || 50) + '%');
     setFieldValue('settingMinOpportunity', s.minOpportunityScore || 55);
     setText('oppVal', String(s.minOpportunityScore || 55));
+    const metaCb = document.getElementById('settingMetaEnabled');
+    if (metaCb) metaCb.checked = s.metaEnabled !== false;
+    setFieldValue('settingMetaThreshold', s.metaThreshold || 0);
+    const sw = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+    sw('settingSwingEnabled', s.swingEnabled !== false);
+    sw('settingSwingAllowLongs', s.swingAllowLongs === true);
+    sw('settingIntradayEnabled', s.intradayEnabled === true);
+    setText('metaThVal', s.metaThreshold ? s.metaThreshold + '%' : 'Auto');
     const stopPct = s.positionStopPercent || 0.8;
     const tpPct = s.positionTpPercent || 1.6;
     setFieldValue('settingPositionStopPercent', stopPct);
@@ -1026,7 +1064,12 @@ async function saveSettingsFromModal() {
     usePDHPDL:              getBool('settingUsePDHPDL'),
     useSessionLevels:       getBool('settingUseSessionLevels'),
     qualityMode:            getBool('settingQualityMode'),
-    tradeLiquidHoursOnly:   getBool('settingTradeLiquidHours', false)
+    tradeLiquidHoursOnly:   getBool('settingTradeLiquidHours', false),
+    metaEnabled:            getBool('settingMetaEnabled', true),
+    metaThreshold:          parseFloat(document.getElementById('settingMetaThreshold')?.value || 0),
+    swingEnabled:           getBool('settingSwingEnabled', true),
+    swingAllowLongs:        getBool('settingSwingAllowLongs', false),
+    intradayEnabled:        getBool('settingIntradayEnabled', false)
   };
 
 
@@ -1207,3 +1250,102 @@ if (document.readyState === 'loading') {
 } else {
   initDashboardUI();
 }
+
+
+// Trade-win filter status line (champion/challenger result from the last retrain)
+async function refreshMetaStatus() {
+  const el = document.getElementById('metaStatus');
+  if (!el) return;
+  try {
+    const m = await (await fetch('/api/meta')).json();
+    const i = m.info || {};
+    const fmt = (v) => (typeof v === 'number' ? (v * 100).toFixed(1) + '%' : 'n/a');
+    const side = (k) => { const x = m.sideRecent?.[k]; return x && x.n ? k + ' ' + (x.winRate * 100).toFixed(0) + '% win / ' + x.avgPnl.toFixed(2) + '% avg (' + x.n + ')' : k + ' n/a'; };
+    el.textContent = (m.ready
+      ? 'ACTIVE · holdout AUC ' + (i.holdoutAuc ?? 0).toFixed(3) + ' · cut-off ' + (m.threshold * 100).toFixed(1) + '% · filtered win ' + fmt(i.filteredWinRate) + ' vs base ' + fmt(i.baseWinRate)
+      : 'OFF (not validated): ' + (i.reason || 'no model yet')) + ' · rows ' + m.datasetRows + ' · ' + side('LONG') + ' · ' + side('SHORT');
+  } catch { el.textContent = 'Filter status unavailable'; }
+}
+refreshMetaStatus();
+setInterval(refreshMetaStatus, 30000);
+
+// Swing mode status line
+async function refreshSwingStatus() {
+  const el = document.getElementById('swingStatus');
+  if (!el) return;
+  try {
+    const m = await (await fetch('/api/swing')).json();
+    if (!m.pairs) { el.textContent = 'Swing scanner starting…'; return; }
+    const c = m.closed || {};
+    const open = (m.open || []).map(p => p.side + ' ' + p.symbol.replace('USDT', '') + ' ' + (p.pnlPct == null ? '' : p.pnlPct.toFixed(2) + '%')).join(', ') || 'none';
+    el.textContent = (m.enabled ? 'ON' : 'OFF') + ' · ' + m.pairs + ' pairs · open: ' + open
+      + ' · closed ' + (c.n || 0) + (c.n ? ' (win ' + (c.winRate * 100).toFixed(0) + '%, avg ' + c.avgPnlPct.toFixed(2) + '%, net $' + c.netUSD.toFixed(2) + ')' : '')
+      + ' · replay benchmark: ~49% win, +0.36%/trade' + (m.lastScan ? ' · last 4h scan: ' + m.lastScan.signals + ' signals, ' + m.lastScan.opened + ' opened' : '');
+  } catch { el.textContent = 'Swing status unavailable'; }
+}
+refreshSwingStatus();
+setInterval(refreshSwingStatus, 30000);
+
+// ===== Tab system =====
+function showTab(id) {
+  document.querySelectorAll('.tab-panel').forEach(p => { p.style.display = p.id === id ? '' : 'none'; });
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  try { localStorage.setItem('activeTab', id); } catch {}
+  if (lastState) requestAnimationFrame(() => {
+    renderVisibleTab(lastState, true);
+    if (id === 'tabResults' || id === 'tabMarket') window.dispatchEvent(new Event('resize')); // charts re-measure
+  });
+}
+document.querySelectorAll('.tab-btn').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+try { const t = localStorage.getItem('activeTab'); if (t && document.getElementById(t)) showTab(t); } catch {}
+
+function updateTabBadges() {
+  const set = (id, n) => { const e = document.getElementById(id); if (e) e.textContent = n; };
+  const pb = document.getElementById('positionsTableBody');
+  set('tabBadgePos', pb ? pb.querySelectorAll('tr:not(:has(.empty-state))').length : 0);
+  const hb = document.getElementById('historyTableBody');
+  set('tabBadgeHist', hb ? hb.querySelectorAll('tr:not(:has(.empty-state))').length : 0);
+}
+
+
+// ===== Swing panel + scanner health =====
+async function refreshSwingPanel() {
+  const health = document.getElementById('scanHealth');
+  try {
+    const m = await fetch('/api/swing').then(r => r.json());
+    const c = m.closed || {};
+    const f$ = v => (v >= 0 ? '+$' : '-$') + Math.abs(v).toFixed(2);
+    const stats = document.getElementById('swingStats');
+    if (stats) stats.innerHTML =
+      `<div class="stat"><b>${m.enabled ? 'ON' : 'OFF'}</b>scanner</div>` +
+      `<div class="stat"><b>${c.n || 0}</b>closed</div>` +
+      `<div class="stat"><b>${c.n ? (c.winRate * 100).toFixed(0) + '%' : '—'}</b>win rate</div>` +
+      `<div class="stat"><b>${c.n ? c.avgPnlPct.toFixed(2) + '%' : '—'}</b>avg / trade</div>` +
+      `<div class="stat"><b>${c.n ? f$(c.netUSD) : '—'}</b>net</div>` +
+      `<div class="stat"><b>${m.lastScan ? m.lastScan.signals + ' / ' + m.lastScan.checked : '—'}</b>last scan signals / pairs</div>`;
+    const sub = document.getElementById('swingPanelSub');
+    if (sub) sub.textContent = 'Replay benchmark ~49% win, +0.36%/trade. Judge after ~30 closed trades. Last scan: ' +
+      (m.lastScanAt ? new Date(m.lastScanAt).toLocaleTimeString() : 'pending');
+    const ob = document.getElementById('swingOpenBody');
+    if (ob) ob.innerHTML = (m.open || []).length ? m.open.map(p =>
+      `<tr><td>${p.symbol}</td><td>${p.side}</td><td>${p.entryPrice}</td><td>${p.since ? new Date(p.since).toLocaleString() : ''}</td><td>${p.pnlPct == null ? '' : p.pnlPct.toFixed(2) + '%'}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="empty-state">No open swing positions.</td></tr>';
+    const hist = m.recent || [];
+    const cb = document.getElementById('swingClosedBody');
+    if (cb) cb.innerHTML = hist.length ? hist.map(t =>
+      `<tr><td>${t.exitTime ? new Date(t.exitTime).toLocaleString() : ''}</td><td>${t.symbol}</td><td>${t.side}</td><td>${t.entryPrice}</td><td>${t.exitPrice}</td><td>${f$(t.netProfit || 0)}</td><td>${t.exitReason || t.reason || ''}</td></tr>`).join('')
+      : '<tr><td colspan="7" class="empty-state">No closed swing trades yet.</td></tr>';
+    const b = document.getElementById('tabBadgeSwing'); if (b) b.textContent = (m.open || []).length;
+    if (health) {
+      const sh = m.health || {};
+      const age = m.lastTickAt ? (Date.now() - new Date(m.lastTickAt).getTime()) / 1000 : null;
+      const ok = m.enabled === false || age == null || age < 180; // age==null: server predates heartbeat, restart it
+      health.className = 'tab-health ' + (ok ? 'ok' : 'bad');
+      health.textContent = ok ? '● scanners running' + (age != null ? ' · swing tick ' + Math.round(age) + 's ago' : '') : '● swing scanner stalled';
+    }
+  } catch {
+    if (health) { health.className = 'tab-health bad'; health.textContent = '● server unreachable'; }
+  }
+}
+refreshSwingPanel();
+setInterval(refreshSwingPanel, 10000);

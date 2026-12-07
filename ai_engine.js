@@ -12,7 +12,14 @@ const { NN_MODEL_FILE, NN_MODEL_LIVE_FILE } = require('./paths');
 const secondOpinion = require('./second_opinion');
 const { rlPolicy } = require('./rl_policy');
 const { buildEntrySight } = require('./analysis_log');
+const { metaFilter } = require('./meta_filter');
 const MIN_NN_TRADES = 20;
+// The legacy net was trained on mixed-side win/loss labels and measured ~0.51 AUC (coin flip).
+// It no longer votes in scoring unless explicitly re-enabled after it has been re-validated.
+const NN_SCORING = process.env.NN_SCORING === '1';
+// REINFORCE policy only ever saw trades the rules chose to take, so it stays advisory-off by default.
+const RL_INFLUENCE = process.env.RL_INFLUENCE === '1';
+const LEARN_VERSION = 2;
 const TRAINABLE_CONFIRMS = ['ADX', 'SMC', 'B', 'RL', '5mF', 'FUND', 'LSR', 'FNG', 'BTC', 'NEWS'];
 
 
@@ -995,16 +1002,22 @@ function evaluateMacroTrend(candles) {
 
 class AIBrain {
   constructor(savedState = null) {
-    this.learningRate = 0.05;
+    this.learningRate = 0.012; // per-trade max step; noisy outcomes must average out, not saturate weights
     this.totalTradesLearned = savedState?.totalTradesLearned || 0;
     this.winRate = savedState?.winRate || 0;
     this.successfulTrades = savedState?.successfulTrades || 0;
     this.totalProfitRealized = savedState?.totalProfitRealized || 0;
     this.experienceMemory = savedState?.experienceMemory || [];
+    // v1 weights were trained with sign-blind updates and a one-way confirmation ratchet.
+    // Reset them once so the corrected learner starts from a clean, neutral prior.
+    const freshLearner = (savedState?.learnVersion || 1) < LEARN_VERSION;
+    this.learnVersion = LEARN_VERSION;
+    this.confirmStats = (!freshLearner && savedState?.confirmStats) || {};
+    this.confirmBase = (!freshLearner && savedState?.confirmBase) || { n: 0, wins: 0 };
     this.confirmWeights = {
       '5m': 1, '15m': 1, '1h': 1, ATR: 1, ADX: 1, SMC: 1, B: 1, RL: 1, '5mF': 1,
-      FUND: 1, LSR: 1, FNG: 1, BTC: 1,
-      ...(savedState?.confirmWeights || {})
+      FUND: 1, LSR: 1, FNG: 1, BTC: 1, NEWS: 1,
+      ...(freshLearner ? {} : (savedState?.confirmWeights || {}))
     };
     this.nnFrozen = false;
     this.nnLoss = savedState?.nnLoss || 0.22;
@@ -1028,7 +1041,8 @@ class AIBrain {
       amdFVG: 1.50             // Strategy 2: Accumulation -> Manipulation -> FVG -> Distribution
     };
 
-    this.weights = { ...DEFAULT_WEIGHTS, ...(savedState?.weights || {}) };
+    this.defaultWeights = DEFAULT_WEIGHTS;
+    this.weights = { ...DEFAULT_WEIGHTS, ...(freshLearner ? {} : (savedState?.weights || {})) };
 
     this.nnModel = null;
     this.nnReady = false;
@@ -1336,7 +1350,7 @@ class AIBrain {
     }
 
     const scoreVol = isVolumeSurge ? 1.0 : 0.0;
-    const scoreNN = (this.nnReady && featureFlags.useNeuralNet !== false)
+    const scoreNN = (NN_SCORING && this.nnReady && featureFlags.useNeuralNet !== false)
       ? (nnBullishProbability - 0.5) * 3
       : 0;
 
@@ -1504,7 +1518,7 @@ class AIBrain {
       }
     }
 
-    const rl = (rlPolicy.ready && Array.isArray(features) && features.length === 15)
+    const rl = (RL_INFLUENCE && rlPolicy.ready && Array.isArray(features) && features.length === 15)
       ? rlPolicy.act(features)
       : { action: 'HOLD', index: 0, probs: [1, 0, 0] };
     if (decision === 'BUY' || decision === 'SHORT') {
@@ -1643,6 +1657,10 @@ class AIBrain {
   }
 
   // Continuous Adaptive Learning from Closed Trades
+  //  - Outcomes go to the trade-win filter's dataset (batch-trained + validated, never per-trade).
+  //  - Indicator weights move by DIRECTION: a signal that pointed the way of a winning trade is
+  //    reinforced, one that pointed against it is reduced (and the reverse after a loss).
+  //  - Confirmation weights come from measured win rates (shrunk toward 1), not a one-way ratchet.
   learnFromTrade(trade) {
     this.totalTradesLearned++;
     const isWin = trade.netProfit > 0;
@@ -1650,64 +1668,65 @@ class AIBrain {
     this.totalProfitRealized += trade.netProfit;
     this.winRate = Math.round((this.successfulTrades / this.totalTradesLearned) * 100);
 
-    const reward = trade.profitPercent / 100;
-
-    // Reward-shaped target (not just win/lose): +4% ≈ 1.0, -4% ≈ 0.0
+    const reward = (trade.profitPercent || 0) / 100;
+    // Target kept for the experience log only (side-aware meaning: "this trade did well").
     const target = Math.max(0, Math.min(1, 0.5 + (trade.profitPercent || 0) / 8));
+
+    try { metaFilter.record(trade); } catch (err) { console.error('[META] record failed:', err.message); }
+
     if (trade.analysis && trade.analysis.features) {
       const rlAction = (trade.side === 'SHORT') ? 'SHORT' : 'LONG';
       this._trainQueue = this._trainQueue
-        .then(() => this.trainNeuralNetOnline(trade.analysis.features, target, { persistFile: NN_MODEL_LIVE_FILE }))
-        .then(() => this.replayExperiences(2))
-        .then(() => this.saveNeuralNet(NN_MODEL_LIVE_FILE))
         .then(() => rlPolicy.learn(trade.analysis.features, rlAction, reward))
         .then(() => {
           if (reward < 0) return rlPolicy.learn(trade.analysis.features, 'HOLD', Math.min(0.012, -reward * 0.5));
         })
-        .catch(err => console.error('[NN] Train queue error:', err.message));
+        .catch(err => console.error('[RL] Train queue error:', err.message));
     }
 
-    // Adaptively adjust all 15 indicator weights based on trade outcome
+    // Directional, normalised weight learning. 1.5% net move ~ 1 unit of reward.
     if (trade.analysis && trade.analysis.rawScores) {
-      const {
-        scoreEMA, scoreRSI, scoreMACD, scoreADX, scoreBB, scoreVol,
-        scoreNN, scoreSMC, scoreCVD, scoreKeyLevels,
-        scoreVWAP, scoreORB, scoreIB, scoreFVG, scorePOC,
-        scoreSweepFVG, scoreAMDFVG
-      } = trade.analysis.rawScores;
-
-      // Positive reward = winning trade, reinforce contributing signals
-      // Negative reward = losing trade, reduce weights of contributing signals
-      const adj = (w, s) => Math.max(0.2, Math.min(3.0, w + (reward * this.learningRate * Math.abs(s || 0))));
-
-      if (scoreEMA)        this.weights.emaTrend          = adj(this.weights.emaTrend, scoreEMA);
-      if (scoreRSI)        this.weights.rsiMomentum        = adj(this.weights.rsiMomentum, scoreRSI);
-      if (scoreMACD)       this.weights.macdMomentum       = adj(this.weights.macdMomentum, scoreMACD);
-      if (scoreADX)        this.weights.adxTrendStrength   = adj(this.weights.adxTrendStrength, scoreADX);
-      if (scoreBB)         this.weights.bollingerBreakout  = adj(this.weights.bollingerBreakout, scoreBB);
-      if (scoreVol)        this.weights.volumeSurge        = adj(this.weights.volumeSurge, scoreVol);
-      if (scoreNN)         this.weights.neuralNetPredictor = adj(this.weights.neuralNetPredictor, scoreNN);
-      if (scoreSMC)        this.weights.smcStructure       = adj(this.weights.smcStructure, scoreSMC);
-      if (scoreCVD)        this.weights.cvdPressure        = adj(this.weights.cvdPressure, scoreCVD);
-      if (scoreKeyLevels)  this.weights.keyLevels          = adj(this.weights.keyLevels, scoreKeyLevels);
-      // NEW: Learn from VWAP, ORB, IB, FVG, POC, Sweep+FVG, AMD+FVG performance
-      if (scoreVWAP)       this.weights.vwapBias           = adj(this.weights.vwapBias, scoreVWAP);
-      if (scoreORB)        this.weights.orbLevel           = adj(this.weights.orbLevel, scoreORB);
-      if (scoreIB)         this.weights.initialBalance     = adj(this.weights.initialBalance, scoreIB);
-      if (scoreFVG)        this.weights.fvgImbalance       = adj(this.weights.fvgImbalance, scoreFVG);
-      if (scorePOC)        this.weights.pocLevel           = adj(this.weights.pocLevel, scorePOC);
-      if (scoreSweepFVG)   this.weights.liquiditySweepFVG  = adj(this.weights.liquiditySweepFVG, scoreSweepFVG);
-      if (scoreAMDFVG)     this.weights.amdFVG             = adj(this.weights.amdFVG, scoreAMDFVG);
+      const dir = trade.side === 'SHORT' ? -1 : 1;
+      const r = Math.max(-1, Math.min(1, (trade.profitPercent || 0) / 1.5));
+      const map = {
+        scoreEMA: 'emaTrend', scoreRSI: 'rsiMomentum', scoreMACD: 'macdMomentum', scoreADX: 'adxTrendStrength',
+        scoreBB: 'bollingerBreakout', scoreVol: 'volumeSurge', scoreNN: 'neuralNetPredictor', scoreSMC: 'smcStructure',
+        scoreCVD: 'cvdPressure', scoreKeyLevels: 'keyLevels', scoreVWAP: 'vwapBias', scoreORB: 'orbLevel',
+        scoreIB: 'initialBalance', scoreFVG: 'fvgImbalance', scorePOC: 'pocLevel',
+        scoreSweepFVG: 'liquiditySweepFVG', scoreAMDFVG: 'amdFVG'
+      };
+      for (const [scoreKey, wKey] of Object.entries(map)) {
+        const sc = Number(trade.analysis.rawScores[scoreKey]);
+        if (!sc || wKey === 'neuralNetPredictor') continue;
+        // agreement > 0: this signal pointed with the trade; < 0: it pointed against it
+        let agree = Math.max(-1, Math.min(1, sc * dir / 2));
+        if (scoreKey === 'scoreVol') agree = Math.abs(agree); // volume has no direction of its own
+        const base = this.defaultWeights[wKey];
+        let w = this.weights[wKey] + r * this.learningRate * agree;
+        w += (base - w) * 0.02; // slow pull back to prior so noise cannot run away
+        this.weights[wKey] = Math.max(0.3, Math.min(2.5, w));
+      }
     }
 
     const sight = trade.entrySight || trade.analysis?.entrySight;
+    this.confirmBase.n++;
+    if (isWin) this.confirmBase.wins++;
     if (sight && Array.isArray(sight.agreed)) {
-      const bump = reward >= 0 ? 0.04 : -0.05;
       for (const tag of sight.agreed) {
         if (!TRAINABLE_CONFIRMS.includes(tag)) continue;
-        const cur = Number(this.confirmWeights[tag] ?? 1);
-        this.confirmWeights[tag] = Math.max(0.3, Math.min(2.5, cur + bump));
+        const st = this.confirmStats[tag] || (this.confirmStats[tag] = { n: 0, wins: 0 });
+        st.n++;
+        if (isWin) st.wins++;
       }
+    }
+    // weight = 1 + shrunk (tag win rate - overall win rate); needs evidence before it moves
+    const baseWr = this.confirmBase.n ? this.confirmBase.wins / this.confirmBase.n : 0.5;
+    for (const tag of TRAINABLE_CONFIRMS) {
+      const st = this.confirmStats[tag];
+      if (!st || st.n < 10 || tag === '5mF') continue; // 5mF has its own skill-based update in server.js
+      const shrink = st.n / (st.n + 40);
+      const edge = (st.wins / st.n - baseWr) * shrink;
+      this.confirmWeights[tag] = Math.max(0.5, Math.min(1.8, 1 + edge * 4));
     }
 
     this.experienceMemory.unshift({
@@ -1749,6 +1768,11 @@ class AIBrain {
       nnLoadedFromDisk: this.nnLoadedFromDisk,
       minTradesForNn: MIN_NN_TRADES,
       confirmWeights: this.confirmWeights,
+      confirmStats: this.confirmStats,
+      confirmBase: this.confirmBase,
+      learnVersion: this.learnVersion,
+      metaFilter: metaFilter.status(),
+      nnScoring: NN_SCORING,
       nnFrozen: false,
       nnLiveLearning: true
     };

@@ -881,3 +881,15 @@ input[type="range"] {
   background: var(--primary);
   box-shadow: 0 0 8px var(--primary-glow);
 }
+
+/* ===== Tab system ===== */
+.tab-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:4px 0 12px; padding:6px; background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.07); border-radius:12px; position:sticky; top:0; z-index:20; backdrop-filter:blur(8px); }
+.tab-btn { background:transparent; border:1px solid transparent; color:#8a99ad; font:600 13px 'Plus Jakarta Sans',sans-serif; padding:9px 14px; border-radius:9px; cursor:pointer; transition:.15s; }
+.tab-btn:hover { color:#fff; background:rgba(255,255,255,.05); }
+.tab-btn.active { color:#00f2fe; background:rgba(0,242,254,.1); border-color:rgba(0,242,254,.35); }
+.tab-badge { display:inline-block; min-width:18px; padding:1px 6px; margin-left:4px; border-radius:10px; background:rgba(255,255,255,.1); font-size:11px; text-align:center; }
+.tab-health { margin-left:auto; font-size:12px; color:#8a99ad; padding-right:8px; }
+.tab-health.ok { color:#00e676; } .tab-health.bad { color:#ff5252; }
+.swing-stats { display:flex; gap:12px; flex-wrap:wrap; padding:0 16px 12px; }
+.swing-stats .stat { background:rgba(255,255,255,.04); border-radius:10px; padding:8px 14px; font-size:12px; color:#8a99ad; }
+.swing-stats .stat b { display:block; font-size:16px; color:#fff; }

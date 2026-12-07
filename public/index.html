@@ -68,6 +68,115 @@
       </div>
     </section>
 
+    <!-- Tab bar: results first -->
+    <nav class="tab-bar" id="mainTabs">
+      <button class="tab-btn active" data-tab="tabPositions">⚡ Open Positions <span class="tab-badge" id="tabBadgePos">0</span></button>
+      <button class="tab-btn" data-tab="tabHistory">📜 Closed Trades <span class="tab-badge" id="tabBadgeHist">0</span></button>
+      <button class="tab-btn" data-tab="tabSwing">🌊 Swing (4h) <span class="tab-badge" id="tabBadgeSwing">0</span></button>
+      <button class="tab-btn" data-tab="tabResults">📅 Daily &amp; Equity</button>
+      <button class="tab-btn" data-tab="tabMarket">🔍 Scanner &amp; Chart</button>
+      <span class="tab-health" id="scanHealth" title="Background scanners">● checking…</span>
+    </nav>
+
+
+    <div class="tab-panel" id="tabPositions">
+    <!-- Active Positions & Trailing SL/TP Tracker -->
+    <section class="positions-section">
+      <div class="panel-header">
+        <h3>⚡ Active Positions & Trailing SL/TP Monitor</h3>
+        <span class="subtext">Stops and targets are on position PnL. Trail only after a full +0.8% (1R), then keep about +0.45% so winners are not locked as crumbs after fees.</span>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Position ID</th>
+              <th>Opened</th>
+              <th>Coin</th>
+              <th>Direction</th>
+              <th>Saw / agreed</th>
+              <th>Entry Price</th>
+              <th>Current Price</th>
+              <th>Position stop</th>
+              <th>Position target</th>
+              <th>Invested (USDT)</th>
+              <th>Unrealized PnL</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="positionsTableBody">
+            <tr>
+              <td colspan="12" class="empty-state">No open positions. AI is scanning for high-confidence entries...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    </div>
+
+
+    <div class="tab-panel" id="tabHistory" style="display:none">
+    <!-- Trade History & Learning Logs -->
+    <section class="history-section">
+      <div class="panel-header">
+        <h3 id="historyTitle">📜 Closed Trades — all saved (0.1% fee deducted)</h3>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Opened</th>
+              <th>Closed</th>
+              <th>Coin</th>
+              <th>Direction</th>
+              <th>Entry</th>
+              <th>Exit</th>
+              <th>Invested</th>
+              <th>Total Fees (0.1%)</th>
+              <th>Net Realized PnL</th>
+              <th>Exit Reason</th>
+              <th>Why it broke</th>
+              <th>Saw / agreed</th>
+              <th>Rules feedback</th>
+            </tr>
+          </thead>
+          <tbody id="historyTableBody">
+            <tr>
+              <td colspan="13" class="empty-state">No closed trades yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    </div>
+
+
+    <div class="tab-panel" id="tabSwing" style="display:none">
+
+    <section class="positions-section" id="swingPanel">
+      <div class="panel-header">
+        <h3>🌊 Swing mode — 4h entries, paper only</h3>
+        <span class="subtext" id="swingPanelSub">Loading…</span>
+      </div>
+      <div class="swing-stats" id="swingStats"></div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead><tr><th>Coin</th><th>Direction</th><th>Entry</th><th>Open since</th><th>Unrealized PnL</th></tr></thead>
+          <tbody id="swingOpenBody"><tr><td colspan="5" class="empty-state">No open swing positions.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="panel-header" style="margin-top:14px"><h3>Closed swing trades</h3></div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead><tr><th>Closed</th><th>Coin</th><th>Direction</th><th>Entry</th><th>Exit</th><th>Net PnL</th><th>Exit reason</th></tr></thead>
+          <tbody id="swingClosedBody"><tr><td colspan="7" class="empty-state">No closed swing trades yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    </div>
+
+
+    <div class="tab-panel" id="tabResults" style="display:none">
     <!-- Daily Performance Overview Section -->
     <section class="positions-section" style="margin-top: 0; padding: 12px 16px;">
       <div class="panel-header" style="border-bottom: none; margin-bottom: 8px; padding: 0;">
@@ -83,7 +192,6 @@
         <div style="color: #8a99ad; font-size: 13px;">Loading daily results...</div>
       </div>
     </section>
-
     <section class="positions-section" style="margin-top: 0;">
       <div class="panel-header">
         <h3>Session equity (you are already trading on 1-minute data)</h3>
@@ -97,7 +205,10 @@
         <canvas id="equityChart"></canvas>
       </div>
     </section>
+    </div>
 
+
+    <div class="tab-panel" id="tabMarket" style="display:none">
     <!-- Center Market & Chart Section -->
     <div class="main-columns">
       
@@ -271,72 +382,8 @@
         </div>
       </section>
     </div>
+    </div>
 
-    <!-- Active Positions & Trailing SL/TP Tracker -->
-    <section class="positions-section">
-      <div class="panel-header">
-        <h3>⚡ Active Positions & Trailing SL/TP Monitor</h3>
-        <span class="subtext">Stops and targets are on position PnL. Trail only after a full +0.8% (1R), then keep about +0.45% so winners are not locked as crumbs after fees.</span>
-      </div>
-      <div class="table-responsive">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Position ID</th>
-              <th>Opened</th>
-              <th>Coin</th>
-              <th>Direction</th>
-              <th>Saw / agreed</th>
-              <th>Entry Price</th>
-              <th>Current Price</th>
-              <th>Position stop</th>
-              <th>Position target</th>
-              <th>Invested (USDT)</th>
-              <th>Unrealized PnL</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="positionsTableBody">
-            <tr>
-              <td colspan="12" class="empty-state">No open positions. AI is scanning for high-confidence entries...</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- Trade History & Learning Logs -->
-    <section class="history-section">
-      <div class="panel-header">
-        <h3 id="historyTitle">📜 Closed Trades — all saved (0.1% fee deducted)</h3>
-      </div>
-      <div class="table-responsive">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Opened</th>
-              <th>Closed</th>
-              <th>Coin</th>
-              <th>Direction</th>
-              <th>Entry</th>
-              <th>Exit</th>
-              <th>Invested</th>
-              <th>Total Fees (0.1%)</th>
-              <th>Net Realized PnL</th>
-              <th>Exit Reason</th>
-              <th>Why it broke</th>
-              <th>Saw / agreed</th>
-              <th>Rules feedback</th>
-            </tr>
-          </thead>
-          <tbody id="historyTableBody">
-            <tr>
-              <td colspan="13" class="empty-state">No closed trades yet.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
 
   </main>
 
@@ -472,6 +519,34 @@
                 <span>Min Opportunity Score: <strong id="oppVal" style="color:#00f2fe">55</strong></span>
                 <input type="range" id="settingMinOpportunity" min="35" max="85" step="1" value="55" oninput="document.getElementById('oppVal').textContent = this.value">
               </label>
+            </div>
+            <div class="form-row">
+              <label style="display:flex;gap:8px;align-items:center">
+                <input type="checkbox" id="settingMetaEnabled" checked>
+                <span>Trade-win filter (blocks setups a validated model rates unlikely to win)</span>
+              </label>
+            </div>
+            <div class="form-row">
+              <label>
+                <span>Filter win-probability cut-off: <strong id="metaThVal" style="color:#00f2fe">Auto</strong> &nbsp;<small>(higher = fewer trades, higher win rate)</small></span>
+                <input type="range" id="settingMetaThreshold" min="0" max="80" step="1" value="0" oninput="document.getElementById('metaThVal').textContent = this.value === '0' ? 'Auto' : this.value + '%'">
+              </label>
+              <div id="metaStatus" style="font-size:12px;opacity:.8;margin-top:4px">Filter status: loading…</div>
+            </div>
+            <div class="form-row">
+              <label style="display:flex;gap:8px;align-items:center">
+                <input type="checkbox" id="settingSwingEnabled" checked>
+                <span>Swing mode: 4h entries, 3% stop / 6% target, 72h max hold (paper only)</span>
+              </label>
+              <label style="display:flex;gap:8px;align-items:center">
+                <input type="checkbox" id="settingSwingAllowLongs">
+                <span>Allow swing longs (replays: longs lost money, shorts made it)</span>
+              </label>
+              <label style="display:flex;gap:8px;align-items:center">
+                <input type="checkbox" id="settingIntradayEnabled">
+                <span>Intraday 1m/5m entries (no measured edge; off by default)</span>
+              </label>
+              <div id="swingStatus" style="font-size:12px;opacity:.8;margin-top:4px">Swing status: loading…</div>
             </div>
           </div>
 

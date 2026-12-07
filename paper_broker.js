@@ -182,6 +182,8 @@ class PaperBroker {
         ? currentPrice * (1 - 2 * this.feeRate)
         : currentPrice * (1 + 2 * this.feeRate),
       status: 'OPEN',
+      mode: options.swing ? 'SWING' : 'INTRADAY',
+      maxHoldMs: options.swing ? Math.max(1, Number(options.swingMaxHoldHours) || 72) * 3600000 : null,
       analysis: slimAnalysis(analysis) || analysis,
       entrySight,
       whoAgreed: (entrySight.confirms || []).join('+') || entrySight.summary || 'none',
@@ -250,12 +252,14 @@ class PaperBroker {
   applyPositionPnlTrail(pos, pnlPct) {
     const risk = pos.positionRiskPercent || 1.2;
     const targetTp = pos.tpPnlPercent || 3.0;
+    // Swing trades use the same ladder as intraday, stretched in proportion to their wider target (6% vs 3.5%).
+    const sc = pos.mode === 'SWING' ? (targetTp / 3.5) : 1;
 
     // Step 1: Breakeven lock when profit reaches +1.8%
     // Locks +0.35% (fully covers fees and slippage, securing profit)
     // Provides 1.45% cushion for normal trend pullbacks
-    if (pnlPct >= 1.8) {
-      const lock = 0.35;
+    if (pnlPct >= 1.8 * sc) {
+      const lock = 0.35 * sc;
       if (lock > (pos.slPnlPercent || -risk)) {
         pos.slPnlPercent = lock;
         pos.trailingActivated = true;
@@ -263,8 +267,8 @@ class PaperBroker {
     }
     // Step 2: Active trailing once profit reaches +2.4%
     // Trails at safe 1.0% distance to avoid getting shaken out on 1m wicks
-    if (pnlPct >= 2.4) {
-      const lock = Math.max(0.8, pnlPct - 1.0);
+    if (pnlPct >= 2.4 * sc) {
+      const lock = Math.max(0.8 * sc, pnlPct - 1.0 * sc);
       if (lock > (pos.slPnlPercent || -risk)) {
         pos.slPnlPercent = lock;
         pos.trailingActivated = true;
@@ -272,8 +276,8 @@ class PaperBroker {
     }
     // Step 3: Approaching target take-profit (>= 2.8% or 90% of TP)
     // Tighten trail to lock in the bulk of the move without capping upside
-    if (pnlPct >= Math.min(2.8, targetTp * 0.9)) {
-      const tightLock = Math.max(1.8, pnlPct - 0.5);
+    if (pnlPct >= Math.min(2.8 * sc, targetTp * 0.9)) {
+      const tightLock = Math.max(1.8 * sc, pnlPct - 0.5 * sc);
       if (tightLock > (pos.slPnlPercent || -risk)) {
         pos.slPnlPercent = tightLock;
         pos.trailingActivated = true;
@@ -350,7 +354,12 @@ class PaperBroker {
         // Release stale trades if held >4h (240 min) and flat or negative
         const holdMs = pos.entryTime ? (Date.now() - new Date(pos.entryTime).getTime()) : 0;
         const holdMin = holdMs / 60000;
-        if (holdMin >= 240 && pnlPct < 0.2) {
+        if (pos.mode === 'SWING') {
+          if (holdMs >= (pos.maxHoldMs || 72 * 3600000)) {
+            shouldClose = true;
+            exitReason = `Swing time exit (${Math.round((pos.maxHoldMs || 72 * 3600000) / 3600000)}h)`;
+          }
+        } else if (holdMin >= 240 && pnlPct < 0.2) {
           shouldClose = true;
           exitReason = holdMin >= 360 ? 'Stale exit (>6h)' : 'Stale exit (>4h flat)';
         }
